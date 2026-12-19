@@ -91,6 +91,9 @@ pub fn set_threads(threads: usize) {
         .ok();
 }
 
+/// Fragments currently being processed by run_batch (see pipeline::run's waves).
+pub static ACTIVE_FRAGMENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Batch entry: process pre-batched fragment FASTAs with parallelism at the
 /// FRAGMENT level (1 fragment/worker), writing `<outdir>/<basename>.tirvish.tsv`
 /// per fragment as it finishes. The per-seed inner par_iter in pipeline::run
@@ -100,9 +103,12 @@ pub fn set_threads(threads: usize) {
 /// Mirrors grf_rs::run_batch. Returns the number of fragments processed.
 pub fn run_batch(paths: &[String], outdir: &str, p: &crate::params::Params) -> usize {
     use rayon::prelude::*;
+    use std::sync::atomic::Ordering::Relaxed;
     paths.par_iter().for_each(|path| {
         let contigs = read_fasta(path);
+        ACTIVE_FRAGMENTS.fetch_add(1, Relaxed);
         let mut els = pipeline::run(&contigs, p);
+        ACTIVE_FRAGMENTS.fetch_sub(1, Relaxed);
         let base = std::path::Path::new(path)
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
@@ -123,6 +129,7 @@ pub mod seeds;
 pub mod similarity;
 pub mod tsd;
 pub mod twobit;
+pub mod winseeds;
 pub mod xdrop;
 
 // Stage modules land here as the port progresses (Phase A):

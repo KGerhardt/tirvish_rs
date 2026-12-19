@@ -31,7 +31,7 @@ pub fn store_seed(
     midpos: u64,
     total_logical: u64,
     num_contigs: u64,
-    seqnum_of: &[u32],
+    seqnum: impl Fn(u64) -> u32,
     min_tir_distance: u64,
     max_tir_distance: u64,
     max_tir_length: u64,
@@ -50,8 +50,8 @@ pub fn store_seed(
         return;
     }
     // 3. same (mirror-corresponding) contig
-    let seqnum1 = seqnum_of[pos1 as usize];
-    let seqnum2 = seqnum_of[pos2 as usize];
+    let seqnum1 = seqnum(pos1);
+    let seqnum2 = seqnum(pos2);
     if seqnum2 as u64 != num_contigs - 1 - seqnum1 as u64 {
         return;
     }

@@ -28,18 +28,18 @@ fn main() {
         e.total_orig, e.total_logical, e.midpos, e.num_contigs, e.k, nsuf
     );
 
-    let (sa, lcp) = sa_lcp(&e.sa_input, e.k);
+    let (sa, lcp) = { let (t, k) = e.sa_text(); sa_lcp(&t, k) };
     // ACGT suffixes sort first (codes < sentinels): take the nsuf-length prefix.
-    debug_assert!(e.sa_input[sa[nsuf - 1] as usize] < ALPHA as i32);
-    debug_assert!(nsuf == sa.len() || e.sa_input[sa[nsuf] as usize] >= ALPHA as i32);
-    let suftab: Vec<u64> = sa[..nsuf].iter().map(|&x| x as u64).collect();
-    let lcptab: Vec<u64> = lcp[..nsuf].iter().map(|&x| x as u64).collect();
+    debug_assert!((e.enc[sa[nsuf - 1] as usize] as u32) < ALPHA);
+    debug_assert!(nsuf == sa.len() || e.enc[sa[nsuf] as usize] as u32 >= ALPHA);
+    let suftab: Vec<u32> = sa[..nsuf].iter().map(|&x| x as u32).collect();
+    let lcptab: Vec<u32> = lcp[..nsuf].iter().map(|&x| x as u32).collect();
 
     let mut seeds: Vec<Seed> = Vec::new();
     enumerate_maxpairs(&suftab, &lcptab, params::SEED, ALPHA, &e.enc, |len, p1, p2| {
         store_seed(
             &mut seeds, len, p1, p2, e.midpos, e.total_logical, e.num_contigs,
-            &e.seqnum_of, params::MIN_TIR_DIST, params::MAX_TIR_DIST, params::MAX_TIR_LEN,
+            |q| e.seqnum(q), params::MIN_TIR_DIST, params::MAX_TIR_DIST, params::MAX_TIR_LEN,
         );
     });
 
@@ -50,7 +50,10 @@ fn main() {
         for sd in &s {
             println!(
                 "SEED\tpos1={}\tpos2={}\tlen={}\tdist={}\tseqnum1={}",
-                sd.pos1, sd.pos2, sd.len, sd.distance, sd.contignumber
+                sd.pos1, sd.pos2, sd.len,
+                // distance as store_seed computes it (no longer stored in Seed)
+                params::reversepos(e.total_logical, sd.pos2 as u64) + 1 - sd.len as u64 - sd.pos1 as u64,
+                sd.contignumber
             );
         }
     }

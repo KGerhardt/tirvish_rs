@@ -36,7 +36,46 @@ The exact expected outputs are committed in `testdata/expected_candidates.tar.gz
 (the four per-chunk candidate TSVs); `testdata/run_compare.sh` regenerates them
 with `gt tirvish` + `tirvish_rs` side by side, times both, and diffs them.
 
-## Performance (per-stage, chunk0, single-threaded)
+## This branch: exact skips, windowed seeds, lower memory
+
+Output is byte-identical to v0.1.1 (and so to gt tirvish). What changed:
+
+- **Stage 1 without maximal-pair enumeration** (`winseeds`): seeds come from a
+  windowed 20-mer join between the forward and mirrored halves (only pairs within
+  the TIR distance window), extended by LCE; the SA/LCP is used only to put the
+  seeds in maxpairs' emission order, which is the stage-5 tie-break. `seed > 32`
+  falls back to maxpairs.
+- **Exact skips** (`pipeline`): a seed is skipped when its candidate provably
+  cannot change the output, i.e. when an already computed overlapping candidate
+  is guaranteed to win stage 5. A scout pass computes "bare" seeds (no X-drop
+  extension at a 4-base cap) first, so their 100%-similar candidates can rule
+  out the rest. The scout choice affects speed only; every skip is a proof.
+- **X-drop and TSD**: band-only X-drop rows with a 4-bit LCE; the TSD search
+  sorts the flank suffixes once per call.
+- **Memory**: the SA is built from a consumed text, the LCP by the Phi method into
+  that buffer, the window search runs before the SA exists, the seed ordering
+  uses 16 B per seed, `enc` is one byte per position, and the per-position contig
+  table and libsais text are no longer kept.
+
+Whole genomes on OSC Pitzer (48 threads, `--batch`, TIR-Learner options, 5 Mbp
+chunks), against v0.1.1; every chunk's output identical:
+
+| genome set | chunks | CPU | peak RSS |
+|---|---:|---|---|
+| Pacific white shrimp (repeat-dense) | 65 | 7,298 → 1,344 s (5.4× less) | 13.2 → 9.2 GB |
+| rice, fugu, 7 VGP genomes (ordinary) | 3,665 | 7–13% less | ≈13.5 → 6.3 GB |
+
+Single-threaded, per 5 Mbp chunk: shrimp oracle chunks 86–125 s → 11–19 s;
+rice chunks 1.6 s → 1.35 s; peak 286–331 MB → 154–321 MB.
+
+Checks (`cargo test`, and the examples): window seeds equal maxpairs seeds in set
+and order (`seedcmp`, unit test); new vs original path on random repeat-rich
+genomes (`skipcheck`); the new X-drop vs the reference on every call
+(`xdropcmp`); lean SA/LCP vs libsais + Kasai; TSD enumeration vs the reference.
+`TIRVISH_MAXPAIRS=1` and `TIRVISH_NO_SKIP=1` select the original stage 1 and
+disable the skips; `TIRVISH_TIMING=1` prints stage times and memory.
+
+## Performance (v0.1.1, per-stage, chunk0, single-threaded)
 
 Wall seconds for the final tirvish_rs vs the instrumented gt 1.6.5 reference, on
 chunk0 (~5.25 Mb, ~5.1 M seeds). See `OPTIMIZATIONS.md` for the change-by-change
@@ -56,7 +95,7 @@ edit distance cut it to ~17 s, leaving Xdrop (~48 s) as the largest stage. (Thes
 per-stage figures were measured during development; the env-gated timing
 instrumentation has since been removed from the production build.)
 
-## Performance (overall, all chunks, single-threaded)
+## Performance (v0.1.1, overall, all chunks, single-threaded)
 
 End-to-end wall time per oracle chunk — gt = `suffixerator` (~6 s) + `tirvish`
 search, vs tirvish_rs single-threaded. Consistent ~6.2–6.8× across all four:
@@ -72,9 +111,10 @@ search, vs tirvish_rs single-threaded. Consistent ~6.2–6.8× across all four:
 ## Pipeline (gt source → module)
 
 1. `encode` / `sa` — gt's `-mirrored` encseq layout; SA via libsais over an
-   integer alphabet (ACGT + unique sentinels), LCP via Kasai.
-2. `maxpairs` — Abouelhoda–Kurtz maximal-pairs (`esa-maxpairs.c` +
-   `esa-bottomup-maxpairs.inc`).
+   integer alphabet (ACGT + unique sentinels), LCP via the Phi method.
+2. `winseeds` — the same seeds as maxpairs by windowed k-mer join, in maxpairs'
+   order; `maxpairs` — Abouelhoda–Kurtz maximal-pairs (`esa-maxpairs.c` +
+   `esa-bottomup-maxpairs.inc`), the fallback and reference.
 3. `seeds` — `gt_tir_store_seeds` (midpos / distance / contig / length filters).
 4. `xdrop` — `gt_evalxdroparbitscoresextend` (Zhang–Schwartz–Miller greedy Xdrop).
 5. `tsd` — `gt_tir_search_for_TSDs` + best-TSD (brute-force flank MEMs; gt builds

@@ -158,7 +158,7 @@ fn processleafedge(
     father: &mut BuInfo,
     leafnumber: u64,
     state: &mut State,
-    enc: &[u32],
+    enc: &[u8],
     process: &mut impl FnMut(u64, u64, u64),
 ) {
     if fatherdepth < state.searchlength {
@@ -168,7 +168,7 @@ fn processleafedge(
     let leftchar = if leafnumber == 0 {
         initial_char(state.alphabetsize)
     } else {
-        enc[(leafnumber - 1) as usize]
+        enc[(leafnumber - 1) as usize] as u32
     };
     state.initialized = false;
     if firstsucc {
@@ -277,7 +277,7 @@ pub fn enumerate_maxpairs(
     lcptab: &[u32],
     searchlength: u64,
     alphabetsize: u32,
-    enc: &[u32],
+    enc: &[u8],
     mut process: impl FnMut(u64, u64, u64),
 ) {
     let n = suftab.len();
@@ -379,10 +379,10 @@ mod tests {
 
     // Longest common extension over `enc` (sentinel value `alphabetsize` is unique
     // per its single occurrence, so it terminates any match).
-    fn lce(enc: &[u32], a: u64, b: u64) -> u64 {
+    fn lce(enc: &[u8], a: u64, b: u64) -> u64 {
         let (mut i, mut j) = (a as usize, b as usize);
         let mut l = 0u64;
-        while i < enc.len() && j < enc.len() && enc[i] < ALPHA && enc[j] < ALPHA && enc[i] == enc[j] {
+        while i < enc.len() && j < enc.len() && (enc[i] as u32) < ALPHA && (enc[j] as u32) < ALPHA && enc[i] == enc[j] {
             i += 1; j += 1; l += 1;
         }
         l
@@ -391,7 +391,7 @@ mod tests {
 
     // Build SA over the ACGT-start positions (0..m), ordered by their enc suffix
     // (sentinel at index m makes all distinct & terminates matches), + LCP table.
-    fn naive_sa_lcp(enc: &[u32], m: usize) -> (Vec<u64>, Vec<u64>) {
+    fn naive_sa_lcp(enc: &[u8], m: usize) -> (Vec<u64>, Vec<u64>) {
         let mut sa: Vec<u64> = (0..m as u64).collect();
         sa.sort_by(|&a, &b| {
             let (mut i, mut j) = (a as usize, b as usize);
@@ -407,7 +407,7 @@ mod tests {
     }
 
     // Reference: every left- AND right-maximal exact pair (len, lo, hi), len>=sl.
-    fn brute(enc: &[u32], m: usize, sl: u64) -> HashSet<(u64, u64, u64)> {
+    fn brute(enc: &[u8], m: usize, sl: u64) -> HashSet<(u64, u64, u64)> {
         let mut out = HashSet::new();
         for i in 0..m as u64 {
             for j in (i + 1)..m as u64 {
@@ -422,10 +422,11 @@ mod tests {
 
     fn run_case(seq: &[u32], sl: u64) {
         let m = seq.len();
-        let mut enc = seq.to_vec();
-        enc.push(ALPHA); // trailing unique sentinel
+        let mut enc: Vec<u8> = seq.iter().map(|&c| c as u8).collect();
+        enc.push(ALPHA as u8); // trailing unique sentinel
         let (sa, lcp) = naive_sa_lcp(&enc, m);
         let mut got: HashSet<(u64, u64, u64)> = HashSet::new();
+        let (sa, lcp): (Vec<u32>, Vec<u32>) = (sa.iter().map(|&x| x as u32).collect(), lcp.iter().map(|&x| x as u32).collect());
         enumerate_maxpairs(&sa, &lcp, sl, ALPHA, &enc, |len, p1, p2| {
             got.insert((len, p1, p2));
         });

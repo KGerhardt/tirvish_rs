@@ -19,11 +19,17 @@ pub struct TwoBit {
     rev: Vec<u64>,      // codes in reverse order: rev[i] = code at (len-1-i)
     rev_spec: Vec<u64>,
     len: usize,
+    // 4 bits per base, 16 per word: code in bits 0-1, special flag in bit 2.
+    // One load per side per window (the 2-bit form needs two: codes + specials).
+    fwd4: Vec<u64>,
+    rev4: Vec<u64>, // rev4 holds the codes in reverse order, like rev
 }
+
+const MASK1111: u64 = 0x1111_1111_1111_1111; // bit 0 of each 4-bit field
 
 impl TwoBit {
     /// Pack from the per-position codes (`enc`: ACGT 0..3, special == alpha).
-    pub fn from_enc(enc: &[u32], alpha: u32) -> Self {
+    pub fn from_enc(enc: &[u8], alpha: u32) -> Self {
         let len = enc.len();
         let nwords = len / 32 + 2; // +pad so window() can always read widx+1
         let mut fwd = vec![0u64; nwords];
@@ -31,7 +37,7 @@ impl TwoBit {
         let mut rev = vec![0u64; nwords];
         let mut rev_spec = vec![0u64; nwords];
         for (p, &c) in enc.iter().enumerate() {
-            let (code, special) = if c < alpha { (c as u64 & 3, false) } else { (0u64, true) };
+            let (code, special) = if (c as u32) < alpha { (c as u64 & 3, false) } else { (0u64, true) };
             let (w, sh) = (p / 32, 2 * (p % 32));
             fwd[w] |= code << sh;
             if special {
@@ -44,7 +50,16 @@ impl TwoBit {
                 rev_spec[rw] |= 1u64 << rsh;
             }
         }
-        TwoBit { fwd, fwd_spec, rev, rev_spec, len }
+        let nw4 = len / 16 + 2;
+        let mut fwd4 = vec![0u64; nw4];
+        let mut rev4 = vec![0u64; nw4];
+        for (p, &c) in enc.iter().enumerate() {
+            let f = if (c as u32) < alpha { c as u64 & 3 } else { 4 };
+            fwd4[p / 16] |= f << (4 * (p % 16));
+            let rp = len - 1 - p;
+            rev4[rp / 16] |= f << (4 * (rp % 16));
+        }
+        TwoBit { fwd, fwd_spec, rev, rev_spec, len, fwd4, rev4 }
     }
 
     /// ASCII base at `pos` (A/C/G/T), or 'N' for a special (separator/wildcard).
@@ -95,6 +110,45 @@ impl TwoBit {
     /// gt_seqabstract_lcp(forward, ...). Forward compares genome[pa+m] vs
     /// genome[pb+m]; reverse compares genome[pa-m] vs genome[pb-m] (pa/pb are the
     /// first positions of the run). Stops at the first mismatch or special.
+    /// The 4-bit stream and start coordinates for an LCE run in one direction:
+    /// `lce4(words, a + m, b + m, ...)` then walks forward (ascending) in the
+    /// forward text, or descending from pa/pb (reverse).
+    #[inline]
+    pub fn lce4_setup(&self, forward: bool, pa: usize, pb: usize) -> (&[u64], usize, usize) {
+        if forward {
+            (&self.fwd4, pa, pb)
+        } else {
+            (&self.rev4, self.len - 1 - pa, self.len - 1 - pb)
+        }
+    }
+
+    /// Same value as `lce` on the matching stream: matching bases from pa/pb,
+    /// stopping at the first mismatch or special, at most maxlen.
+    #[inline(always)]
+    pub fn lce4(words: &[u64], pa: usize, pb: usize, maxlen: usize) -> usize {
+        #[inline(always)]
+        fn window(words: &[u64], pos: usize) -> u64 {
+            let bit = 4 * pos;
+            let (widx, off) = (bit / 64, bit % 64);
+            let lo = words[widx] >> off;
+            let hi = if off == 0 { 0 } else { words[widx + 1] << (64 - off) };
+            lo | hi
+        }
+        let mut m = 0;
+        while m < maxlen {
+            let wa = window(words, pa + m);
+            let wb = window(words, pb + m);
+            let x = wa ^ wb;
+            let stop = ((x | (x >> 1)) | ((wa | wb) >> 2)) & MASK1111;
+            if stop == 0 {
+                m += 16;
+            } else {
+                return (m + (stop.trailing_zeros() / 4) as usize).min(maxlen);
+            }
+        }
+        maxlen
+    }
+
     #[inline]
     pub fn lce(&self, forward: bool, pa: usize, pb: usize, maxlen: usize) -> usize {
         if forward {
@@ -117,13 +171,13 @@ mod tests {
     const ALPHA: u32 = 4;
 
     // naive reference: gt_seqabstract_lcp over the code array.
-    fn naive(enc: &[u32], forward: bool, pa: usize, pb: usize, maxlen: usize) -> usize {
+    fn naive(enc: &[u8], forward: bool, pa: usize, pb: usize, maxlen: usize) -> usize {
         let n = enc.len();
         let mut m = 0;
         while m < maxlen {
             let (ia, ib) = if forward { (pa + m, pb + m) } else { (pa - m, pb - m) };
             if ia >= n || ib >= n { break; }
-            if enc[ia] >= ALPHA || enc[ib] >= ALPHA || enc[ia] != enc[ib] { break; }
+            if enc[ia] as u32 >= ALPHA || enc[ib] as u32 >= ALPHA || enc[ia] != enc[ib] { break; }
             m += 1;
         }
         m
@@ -136,7 +190,7 @@ mod tests {
         for _ in 0..400 {
             let n = 40 + (next() % 300) as usize;
             // codes 0..3, with ~8% specials (ALPHA)
-            let enc: Vec<u32> = (0..n).map(|_| { let r = next() % 50; if r < 4 { ALPHA } else { r % 4 } }).collect();
+            let enc: Vec<u8> = (0..n).map(|_| { let r = next() % 50; (if r < 4 { ALPHA } else { r % 4 }) as u8 }).collect();
             let tb = TwoBit::from_enc(&enc, ALPHA);
             for _ in 0..40 {
                 let pa = (next() as usize) % n;
@@ -145,10 +199,14 @@ mod tests {
                 let maxf = (n - pa).min(n - pb).min(1 + (next() as usize) % n);
                 assert_eq!(tb.lce(true, pa, pb, maxf), naive(&enc, true, pa, pb, maxf),
                            "fwd pa={pa} pb={pb} maxf={maxf}");
+                let (w, a, b) = tb.lce4_setup(true, pa, pb);
+                assert_eq!(TwoBit::lce4(w, a, b, maxf), naive(&enc, true, pa, pb, maxf), "lce4 fwd");
                 // reverse
                 let maxr = (pa + 1).min(pb + 1).min(1 + (next() as usize) % n);
                 assert_eq!(tb.lce(false, pa, pb, maxr), naive(&enc, false, pa, pb, maxr),
                            "rev pa={pa} pb={pb} maxr={maxr}");
+                let (w, a, b) = tb.lce4_setup(false, pa, pb);
+                assert_eq!(TwoBit::lce4(w, a, b, maxr), naive(&enc, false, pa, pb, maxr), "lce4 rev");
             }
         }
     }

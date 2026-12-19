@@ -12,6 +12,7 @@
 //! seed). All flank bases are read from the forward `enc` (specials == ALPHA).
 
 use crate::encode::ALPHA;
+const SP: u8 = ALPHA as u8; // the special code as stored in enc
 use crate::params::reversepos;
 use std::cmp::Ordering;
 
@@ -42,11 +43,11 @@ struct Tsd {
 /// db-suffix lexicographic order == gt encseq SA order. End-of-string is the
 /// separator, which sorts AFTER any base (special code), so a shorter suffix
 /// (reaching the end first) sorts later.
-fn cmp_suffix(db: &[u32], a: usize, b: usize) -> Ordering {
+fn cmp_suffix(db: &[u8], a: usize, b: usize) -> Ordering {
     let mut m = 0;
     loop {
-        let ca = if a + m < db.len() { db[a + m] } else { u32::MAX };
-        let cb = if b + m < db.len() { db[b + m] } else { u32::MAX };
+        let ca = if a + m < db.len() { db[a + m] as u32 } else { u32::MAX };
+        let cb = if b + m < db.len() { db[b + m] as u32 } else { u32::MAX };
         if ca != cb {
             return ca.cmp(&cb);
         }
@@ -64,11 +65,12 @@ fn cmp_suffix(db: &[u32], a: usize, b: usize) -> Ordering {
 /// of allocating, so the ~4.8M per-seed calls produce no heap churn — eliminating
 /// the glibc arena creep that otherwise grows loop RSS over the run. Same pattern
 /// as the xdrop/greedyedist thread_local front buffers.
-fn enumerate_tsds_into(
+#[cfg_attr(not(test), allow(dead_code))]
+fn enumerate_tsds_ref(
     out: &mut Vec<Tsd>,
     matches: &mut Vec<usize>,
-    db: &[u32],
-    query: &[u32],
+    db: &[u8],
+    query: &[u8],
     minlen: usize,
     left_start: u64,
     right_start: u64,
@@ -83,14 +85,14 @@ fn enumerate_tsds_into(
         matches.clear();
         matches.extend(
             (0..=dblen - minlen)
-                .filter(|&b| (0..minlen).all(|m| db[b + m] < ALPHA && db[b + m] == query[offset + m])),
+                .filter(|&b| (0..minlen).all(|m| db[b + m] < SP && db[b + m] == query[offset + m])),
         );
         matches.sort_by(|&a, &b| cmp_suffix(db, a, b)); // SA order within the interval
         for &dbstart in matches.iter() {
             // left-maximal (gt_mmsearch_isleftmaximal)
             let leftmax = dbstart == 0
                 || offset == 0
-                || db[dbstart - 1] >= ALPHA
+                || db[dbstart - 1] >= SP
                 || db[dbstart - 1] != query[offset - 1];
             if !leftmax {
                 continue;
@@ -99,7 +101,7 @@ fn enumerate_tsds_into(
             let mut extend = 0usize;
             let (mut dbpos, mut qpos) = (dbstart + minlen, offset + minlen);
             while dbpos < dblen && qpos < qlen {
-                if db[dbpos] >= ALPHA || db[dbpos] != query[qpos] {
+                if db[dbpos] >= SP || db[dbpos] != query[qpos] {
                     break;
                 }
                 extend += 1;
@@ -114,6 +116,66 @@ fn enumerate_tsds_into(
                 offset: right_abs - pos1,
                 len: matchlen,
             });
+        }
+    }
+}
+
+/// Same output, in the same order, as `enumerate_tsds_ref`. The reference, for
+/// each query offset, scans every db start for a minlen-base exact match and
+/// sorts the matches by db suffix (SA order). That order does not depend on the
+/// offset, and the matches for one offset are exactly the db starts whose first
+/// minlen bases equal the query's there (all ACGT), which form one contiguous
+/// run of the suffix order. So: sort the candidate db starts (first minlen bases
+/// ACGT) once, then each offset walks its run.
+fn enumerate_tsds_into(
+    out: &mut Vec<Tsd>,
+    order: &mut Vec<usize>,
+    db: &[u8],
+    query: &[u8],
+    minlen: usize,
+    left_start: u64,
+    right_start: u64,
+) {
+    out.clear();
+    let (dblen, qlen) = (db.len(), query.len());
+    if dblen < minlen || qlen < minlen {
+        return;
+    }
+    order.clear();
+    order.extend((0..=dblen - minlen).filter(|&b| db[b..b + minlen].iter().all(|&c| c < SP)));
+    order.sort_by(|&a, &b| cmp_suffix(db, a, b));
+    let first = |b: usize| &db[b..b + minlen];
+    for offset in 0..=(qlen - minlen) {
+        let q = &query[offset..offset + minlen];
+        if q.iter().any(|&c| c >= SP) {
+            continue;
+        }
+        // run of `order` whose first minlen codes equal q (sorted, so contiguous)
+        let lo = order.partition_point(|&b| first(b) < q);
+        for &dbstart in order[lo..].iter() {
+            if first(dbstart) != q {
+                break;
+            }
+            let leftmax = dbstart == 0
+                || offset == 0
+                || db[dbstart - 1] >= SP
+                || db[dbstart - 1] != query[offset - 1];
+            if !leftmax {
+                continue;
+            }
+            let mut extend = 0usize;
+            let (mut dbpos, mut qpos) = (dbstart + minlen, offset + minlen);
+            while dbpos < dblen && qpos < qlen {
+                if db[dbpos] >= SP || db[dbpos] != query[qpos] {
+                    break;
+                }
+                extend += 1;
+                dbpos += 1;
+                qpos += 1;
+            }
+            let pos1 = left_start + dbstart as u64;
+            let right_abs = right_start + offset as u64;
+            out.push(Tsd { pos1, offset: right_abs - pos1, len: (minlen + extend) as u64 });
         }
     }
 }
@@ -182,7 +244,7 @@ fn find_best_tsd(tsds: &[Tsd], pair: &mut TirPair, min_tsd: u64, max_tsd: u64) {
 #[allow(clippy::too_many_arguments)]
 pub fn search_for_tsds(
     pair: &mut TirPair,
-    enc: &[u32],
+    enc: &[u8],
     seq_start_pos1: u64,
     seq_length: u64,
     vicinity: u64,
@@ -271,4 +333,33 @@ pub fn build_pair(
         skip: false,
         similarity: 0.0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tsd_enumeration_matches_reference() {
+        let st = std::cell::Cell::new(0x7531_9aceu64);
+        let next = || { st.set(st.get().wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)); (st.get() >> 33) as u32 };
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        let (mut m1, mut m2) = (Vec::new(), Vec::new());
+        let mut total = 0;
+        for _ in 0..20000 {
+            // short alphabets make many matches; ALPHA is a special
+            let alpha = 1 + next() % 4;
+            let gen = |n: usize| -> Vec<u8> {
+                (0..n).map(|_| if next() % 25 == 0 { SP } else { (next() % alpha) as u8 }).collect()
+            };
+            let db = gen(next() as usize % 30);
+            let q = gen(next() as usize % 30);
+            let minlen = 1 + next() as usize % 4;
+            enumerate_tsds_ref(&mut a, &mut m1, &db, &q, minlen, 1000, 5000);
+            enumerate_tsds_into(&mut b, &mut m2, &db, &q, minlen, 1000, 5000);
+            let key = |t: &Tsd| (t.pos1, t.offset, t.len);
+            assert_eq!(a.iter().map(key).collect::<Vec<_>>(), b.iter().map(key).collect::<Vec<_>>(), "db {db:?} q {q:?} minlen {minlen}");
+            total += a.len();
+        }
+        assert!(total > 100_000, "{total}");
+    }
 }

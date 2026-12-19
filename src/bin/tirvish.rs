@@ -81,4 +81,8 @@ fn main() {
     let mut els = run(&contigs, &p);
     print!("{}", elements_tsv(&mut els));
     eprintln!("{} elements", els.len());
+    if cfg!(feature = "skip-stats") {
+        let v: Vec<u64> = tirvish_rs::pipeline::STATS.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)).collect();
+        eprintln!("skipped before extension {} | after left extension {} | computed: no chain {} not perfect {} past ref_end {}", v[0], v[4], v[1], v[2], v[3] - v[4]);
+    }
 }

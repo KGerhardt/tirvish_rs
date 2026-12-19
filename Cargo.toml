@@ -28,3 +28,6 @@ rapidfuzz = "0.5"
 [lib]
 name = "tirvish_rs"
 path = "src/lib.rs"
+
+[features]
+skip-stats = []

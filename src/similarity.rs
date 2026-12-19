@@ -64,15 +64,15 @@ fn access(fs: &[i64], offset: i64, left: i64, width: i64, k: i64, imin: i64) -> 
     }
 }
 
-/// gt: greedyunitedist — exact unit (Levenshtein) edit distance of the two arms,
-/// each given as an absolute start position into the 2-bit mirror genome plus a
-/// length. All matching runs use the SWAR LCE (forward).
 thread_local! {
     // Front buffer reused across calls. Never read before written within a call
     // (set-before-read invariant), so it needs no clearing between calls.
     static GE_FS: std::cell::RefCell<Vec<i64>> = std::cell::RefCell::new(Vec::new());
 }
 
+/// gt: greedyunitedist — exact unit (Levenshtein) edit distance of the two arms,
+/// each given as an absolute start position into the 2-bit mirror genome plus a
+/// length. All matching runs use the SWAR LCE (forward).
 pub fn greedy_unit_edist(tb: &TwoBit, u_start: usize, v_start: usize, ulen_u: usize, vlen_u: usize) -> u64 {
     let ulen = ulen_u as i64;
     let vlen = vlen_u as i64;
@@ -160,14 +160,6 @@ pub fn greedy_unit_edist(tb: &TwoBit, u_start: usize, v_start: usize, ulen_u: us
     })
 }
 
-/// Banded unit edit distance via rapidfuzz's bit-parallel Myers. Faithful
-/// replacement for `greedy_unit_edist`: similarity is a CANONICAL quantity
-/// (Levenshtein), so any correct algorithm yields the same number, and the
-/// `score_cutoff` reproduces our band (`max/5+2`) exactly — passers (edist <=
-/// band) get the exact distance, failers bail to `band+1`. ~5.7x faster on the
-/// real arm-pair corpus (benchmarked, bit-identical checksum). The arms are
-/// special-free by construction (xdrop stops at specials), so iterating the four
-/// ACGT codes is exact — no wildcard handling needed.
 thread_local! {
     // Per-thread arm scratch (reused; capacity retained). Materializing each arm
     // once via base_at in a tight loop, then handing rapidfuzz contiguous slices,
@@ -178,6 +170,14 @@ thread_local! {
         std::cell::RefCell::new((Vec::new(), Vec::new()));
 }
 
+/// Banded unit edit distance via rapidfuzz's bit-parallel Myers. Faithful
+/// replacement for `greedy_unit_edist`: similarity is a CANONICAL quantity
+/// (Levenshtein), so any correct algorithm yields the same number, and the
+/// `score_cutoff` reproduces our band (`max/5+2`) exactly — passers (edist <=
+/// band) get the exact distance, failers bail to `band+1`. ~5.7x faster on the
+/// real arm-pair corpus (benchmarked, bit-identical checksum). The arms are
+/// special-free by construction (xdrop stops at specials), so iterating the four
+/// ACGT codes is exact — no wildcard handling needed.
 fn banded_edist(
     tb: &TwoBit,
     u_start: usize,

@@ -75,9 +75,6 @@ const REPLACEMENTBIT: u8 = 1;
 const DELETIONBIT: u8 = 2;
 const INSERTIONBIT: u8 = 4;
 
-/// gt: gt_evalxdroparbitscoresextend (xdrop.c:224-431). `forward` is gt's
-/// `rightextension`. Returns the best-scoring extension; ivalue/jvalue are how
-/// far it reached in useq/vseq.
 thread_local! {
     // (f_cur, f_prev, big_t): two rolling front rows + the per-generation best
     // scores. Reused across calls (capacity retained).
@@ -85,8 +82,11 @@ thread_local! {
         std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new()));
 }
 
+/// gt: gt_evalxdroparbitscoresextend (xdrop.c:224-431). `forward` is gt's
+/// `rightextension`. Returns the best-scoring extension; ivalue/jvalue are how
+/// far it reached in useq/vseq.
 #[allow(clippy::too_many_arguments)]
-pub fn eval_xdrop(
+pub fn eval_xdrop_ref(
     forward: bool,
     ulen_u: usize,
     vlen_u: usize,
@@ -315,6 +315,231 @@ pub fn eval_xdrop(
     })
 }
 
+/// Same result as `eval_xdrop_ref` (gt's greedy X-drop), with each generation's
+/// work limited to its live band. The reference keeps every generation's front
+/// row over all diagonals [-d, d], writes the band [lbound - 1, ubound + 1] and
+/// fills the rest with integermin, so each generation costs O(d) however narrow
+/// the band. Here a row stores only its band; any other diagonal reads as
+/// integermin, which is exactly what the reference holds there. Other changes,
+/// all value-preserving:
+/// - The front is the max over the applicable edges (deletion, replacement,
+///   insertion). The reference picks with tie rules through `tmp_dir`, which
+///   change the direction recorded but never the value.
+/// - The reference's `tmp_dir == 0` branch can never run: generation 1 starts at
+///   k = -1, where the insertion edge always applies, so tmp_dir is set before
+///   it is first tested.
+/// - The boundary scans skip runs of integermin, where only one diagonal
+///   (k = integermin - vlen) could match on the lower side, and none on the
+///   upper side (ulen > 0 > integermin).
+#[allow(clippy::too_many_arguments)]
+pub fn eval_xdrop(
+    forward: bool,
+    ulen_u: usize,
+    vlen_u: usize,
+    tb: &TwoBit,
+    ubase: usize,
+    vbase: usize,
+    xdropbelowscore: i64,
+    scores: &ArbitraryScores,
+    dist: &ArbitraryDistances,
+) -> XdropBest {
+    let ulen = ulen_u as i64;
+    let vlen = vlen_u as i64;
+    debug_assert!(ulen != 0 && vlen != 0);
+    // 4-bit stream, direction resolved once: both directions walk ascending.
+    let (words, ua, va) = tb.lce4_setup(forward, ubase, vbase);
+    #[inline(always)]
+    fn lce_at(words: &[u64], ua: usize, va: usize, ulen: i64, vlen: i64, u_start: i64, v_start: i64) -> i64 {
+        let maxlen = (ulen - u_start).min(vlen - v_start);
+        if maxlen <= 0 {
+            return 0;
+        }
+        TwoBit::lce4(words, ua + u_start as usize, va + v_start as usize, maxlen as usize) as i64
+    }
+    let end_k = ulen - vlen;
+    let integermin = -ulen.max(vlen);
+    let mat_half = (scores.mat / 2) as i64;
+    let gcd = dist.gcd as i64;
+    debug_assert!(dist.del == 1 && dist.mis == 1 && dist.ins == 1);
+    let dback = (xdropbelowscore + mat_half) / gcd + 1;
+    let allowed_mininf = (dist.mis.max(dist.ins).max(dist.del) - 1) as i64;
+    const PAD: i64 = 2; // integermin cells stored on each side of a row's band
+
+    XDROP_SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (f_cur, f_prev, big_t) = &mut *guard;
+        big_t.clear();
+        let mut best = XdropBest::default();
+        let mut currd: i64 = 0;
+        let idx0 = lce_at(words, ua, va, ulen, vlen, 0, 0);
+        let (mut lbound, mut ubound) = if idx0 >= ulen || idx0 >= vlen { (1i64, -1i64) } else { (0, 0) };
+        // A row covers diagonals [lo, hi]; it is stored with PAD integermin cells
+        // on each side, diagonal k at index k - base, base = lo - PAD. Diagonals
+        // outside the stored range read as integermin (`get`).
+        f_prev.clear();
+        f_prev.extend_from_slice(&[integermin, integermin, idx0, integermin, integermin]);
+        let (mut plo, mut phi, mut pbase) = (0i64, 0i64, -PAD);
+        let mut bigt_tmp = (idx0 + idx0) * mat_half;
+        best.score = bigt_tmp;
+        best.ivalue = idx0 as u64;
+        best.jvalue = idx0 as u64;
+        big_t.push(bigt_tmp);
+        let mut current_mininf_gen: i64 = 0;
+        let mut always_mininf = true;
+
+        while lbound <= ubound {
+            currd += 1;
+            let (clo, chi) = (lbound - 1, ubound + 1);
+            // reads below touch diagonals [clo - 1, chi + 1] of the previous row
+            if clo - 1 < pbase || chi + 1 > phi + PAD {
+                // (only after the lower boundary rule jumps to a far diagonal)
+                let (nlo, nhi) = ((clo - 1).min(plo - PAD), (chi + 1).max(phi + PAD));
+                let mut row = vec![integermin; (nhi - nlo + 1) as usize];
+                for k in plo..=phi {
+                    row[(k - nlo) as usize] = f_prev[(k - pbase) as usize];
+                }
+                f_prev.clear();
+                f_prev.extend_from_slice(&row);
+                pbase = nlo;
+            }
+            let prev: &[i64] = &f_prev[..];
+            let pk = |k: i64| -> i64 { prev[(k - pbase) as usize] };
+            let previousd = currd - dback;
+            let prune_t = if previousd > 0 && (previousd as usize) < big_t.len() {
+                big_t[previousd as usize] - xdropbelowscore
+            } else {
+                i64::MIN
+            };
+            f_cur.clear();
+            f_cur.resize((chi - clo + 1 + 2 * PAD) as usize, integermin);
+            let cbase = clo - PAD;
+            let mut any_live = false;
+            for k in clo..=chi {
+                // front: max over the edges that apply (deletion k-1, replacement
+                // k, insertion k+1); in the band interior all three apply.
+                let i = if k > lbound && k < ubound {
+                    (pk(k - 1) + 1).max(pk(k) + 1).max(pk(k + 1))
+                } else {
+                    let mut i = integermin;
+                    if lbound < k {
+                        i = pk(k - 1) + 1;
+                    }
+                    if lbound <= k && k <= ubound {
+                        i = i.max(pk(k) + 1);
+                    }
+                    if k < ubound {
+                        i = i.max(pk(k + 1));
+                    }
+                    i
+                };
+                let tmp_row = if i < 0 {
+                    integermin
+                } else {
+                    let mut i = i;
+                    let mut j = i - k;
+                    if (i + j) * mat_half - currd * gcd < prune_t {
+                        integermin
+                    } else if k <= -currd || k >= currd || (pk(k) < i && i <= ulen.min(vlen + k)) {
+                        if ulen > i && vlen > j {
+                            let lcp = lce_at(words, ua, va, ulen, vlen, i, j);
+                            i += lcp;
+                            j += lcp;
+                        }
+                        any_live = true;
+                        let sc = (i + j) * mat_half - currd * gcd;
+                        if sc > bigt_tmp {
+                            bigt_tmp = sc;
+                            best.score = sc;
+                            best.ivalue = i as u64;
+                            best.jvalue = j as u64;
+                            best.best_d = currd;
+                            best.best_k = k;
+                        }
+                        i
+                    } else {
+                        any_live = true;
+                        pk(k)
+                    }
+                };
+                f_cur[(k - cbase) as usize] = tmp_row;
+            }
+            if any_live {
+                always_mininf = false;
+            }
+            if always_mininf {
+                current_mininf_gen += 1;
+                if current_mininf_gen > allowed_mininf {
+                    break;
+                }
+            } else {
+                current_mininf_gen = 0;
+                always_mininf = true;
+            }
+            big_t.push(bigt_tmp);
+            let cur: &[i64] = &f_cur[..];
+            let getc = |k: i64| -> i64 { if k < clo || k > chi { integermin } else { cur[(k - cbase) as usize] } };
+            // alignment finished
+            if -currd <= end_k && end_k <= currd && getc(end_k) == ulen {
+                break;
+            }
+            // pruning lower bound: first live diagonal in [lbound - 1, ubound + 1]
+            for kk in clo..=chi {
+                if cur[(kk - cbase) as usize] > integermin {
+                    lbound = kk;
+                    break;
+                }
+            }
+            // pruning upper bound: last live diagonal in [lbound - 1, ubound + 1]
+            let mut kk = chi;
+            while kk >= lbound - 1 {
+                if getc(kk) > integermin {
+                    ubound = kk;
+                    break;
+                }
+                kk -= 1;
+            }
+            // handling boundaries, lower: largest kk in [lbound, 0] with row == vlen + kk
+            {
+                let kstar = integermin - vlen; // the one diagonal integermin can match
+                let mut kk = 0i64;
+                while kk >= lbound {
+                    if kk > chi || kk < clo {
+                        let stop = if kk > chi { chi.max(lbound - 1) } else { lbound - 1 };
+                        if kstar <= kk && kstar > stop {
+                            lbound = kstar;
+                            break;
+                        }
+                        kk = stop;
+                        continue;
+                    }
+                    if cur[(kk - cbase) as usize] == vlen + kk {
+                        lbound = kk;
+                        break;
+                    }
+                    kk -= 1;
+                }
+            }
+            // handling boundaries, upper: smallest kk in [0, ubound] with row == ulen
+            {
+                let mut kk = 0i64.max(clo);
+                let top = ubound.min(chi);
+                while kk <= top {
+                    if cur[(kk - cbase) as usize] == ulen {
+                        ubound = kk;
+                        break;
+                    }
+                    kk += 1;
+                }
+            }
+            std::mem::swap(f_cur, f_prev);
+            plo = clo;
+            phi = chi;
+            pbase = cbase;
+        }
+        best
+    })
+}
+
 /// Per-seed left (reverse) + right (forward) extension, mirroring
 /// gt_tir_searchforTIRs (tir_stream.c:514-600). Returns (xdrop_left, xdrop_right).
 #[allow(clippy::too_many_arguments)]
@@ -362,4 +587,40 @@ pub fn extend_seed(
         );
     }
     (xleft, xright)
+}
+
+/// The left (reverse) half of `extend_seed`.
+#[allow(clippy::too_many_arguments)]
+pub fn extend_left(
+    tb: &TwoBit, pos1: u64, pos2: u64, seqstart1: u64, seqstart2: u64, alilen: u64,
+    scores: &ArbitraryScores, dist: &ArbitraryDistances, belowscore: i64,
+) -> XdropBest {
+    if alilen != 0 && pos1 > seqstart1 && pos2 > seqstart2 {
+        let l = if alilen <= pos1 - seqstart1 && alilen <= pos2 - seqstart2 {
+            alilen
+        } else {
+            (pos1 - seqstart1).min(pos2 - seqstart2)
+        };
+        eval_xdrop(false, l as usize, l as usize, tb, (pos1 - 1) as usize, (pos2 - 1) as usize, belowscore, scores, dist)
+    } else {
+        XdropBest::default()
+    }
+}
+
+/// The right (forward) half of `extend_seed`.
+#[allow(clippy::too_many_arguments)]
+pub fn extend_right(
+    tb: &TwoBit, pos1: u64, pos2: u64, len: u64, seqend1: u64, seqend2: u64, alilen: u64,
+    scores: &ArbitraryScores, dist: &ArbitraryDistances, belowscore: i64,
+) -> XdropBest {
+    if alilen != 0 && pos1 + len < seqend1 && pos2 + len < seqend2 {
+        let l = if alilen <= seqend1 - (pos1 + len) && alilen <= seqend2 - (pos2 + len) {
+            alilen
+        } else {
+            (seqend1 - (pos1 + len)).min(seqend2 - (pos2 + len))
+        };
+        eval_xdrop(true, l as usize, l as usize, tb, (pos1 + len) as usize, (pos2 + len) as usize, belowscore, scores, dist)
+    } else {
+        XdropBest::default()
+    }
 }
