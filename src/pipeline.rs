@@ -365,6 +365,12 @@ impl Chain {
         }
     }
 
+    /// True if a folded candidate has left start < l (it sorts before any candidate starting at l).
+    #[inline]
+    fn starts_before(&self, l: u64) -> bool {
+        self.active && (self.ref_start as u64) < l
+    }
+
     /// True if any candidate with left start in [min_l, max_l] and right end in
     /// [min_r, max_r] is a no-op for stage 5 (conditions (a)-(c) above).
     #[inline]
@@ -409,6 +415,12 @@ impl Spans {
             self.0.remove(&s0);
         }
         self.0.insert(l, (r, p));
+    }
+
+    /// True if some candidate in the spans has left start < l.
+    #[inline]
+    fn starts_before(&self, l: u64) -> bool {
+        matches!(self.0.keys().next(), Some(&k) if (k as u64) < l)
     }
 
     /// The span strictly containing [min_l, max_r] (start < min_l, end >= max_r).
@@ -535,8 +547,12 @@ fn process_seed(
             let seq_start = e.fwd_seqstart[s.contignumber as usize];
             let seq_len = e.fwd_seqlen[s.contignumber as usize];
             search_for_tsds(&mut probe, &e.enc, seq_start, seq_len, p.vicinity, p.min_tsd_len, p.max_tsd_len);
-            let no_tsd = probe.tsd_length == 0; // no TSD: the real pair is skipped too
             let (l2, r2) = (probe.left_tir_start, probe.right_transformed_end);
+            // No TSD: the real pair is marked skip and never emitted, but a skipped
+            // pair still counts for p0 (gt's pairs[0], which seeds the first
+            // cluster). It cannot be p0 once a known candidate sorts before it,
+            // i.e. has a smaller left start; only then may it be dropped.
+            let no_tsd = probe.tsd_length == 0 && (c.starts_before(l2) || eager.starts_before(l2) || spans.starts_before(l2));
             // Similarity 100 needs identical arms u = [l2, left_tir_end) and
             // v = [pos2 - lj, right_tir_end) (mirror coordinates; the TSD search
             // moves neither v end). Before the right extension |u| >= a and
