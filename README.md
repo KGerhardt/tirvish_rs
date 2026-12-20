@@ -58,12 +58,16 @@ Output is byte-identical to v0.1.1 (and so to gt tirvish). What changed:
   table and libsais text are no longer kept.
 
 Whole genomes on OSC Pitzer (48 threads, `--batch`, TIR-Learner options, 5 Mbp
-chunks), against v0.1.1; every chunk's output identical:
+chunks), against v0.1.1. Every chunk's output is identical:
 
-| genome set | chunks | CPU | peak RSS |
+| genomes | chunks | CPU | peak RSS (median genome) |
 |---|---:|---|---|
-| Pacific white shrimp (repeat-dense) | 65 | 7,298 → 1,344 s (5.4× less) | 13.2 → 9.2 GB |
-| rice, fugu, 7 VGP genomes (ordinary) | 3,665 | 7–13% less | ≈13.5 → 6.3 GB |
+| 579 VGP assemblies (TIR-Learner v4 paper set) | 251,538 | 207.0 → 168.1 h (19% less) | 13.8 → 6.4 GB |
+| African lungfish (40.5 Gbp, of the 579) | 8,131 | 28.1 → 9.8 h (2.9× less) | 14.7 → 9.8 GB |
+| Pacific white shrimp (repeat-dense) | 65 | 2.0 → 0.37 h (5.4× less) | 13.2 → 9.2 GB |
+
+No genome was slower; the median genome needs 1.10× less CPU, the repeat-rich ones
+2-5× less.
 
 Single-threaded, per 5 Mbp chunk: shrimp oracle chunks 86–125 s → 11–19 s;
 rice chunks 1.6 s → 1.35 s; peak 286–331 MB → 154–321 MB.
