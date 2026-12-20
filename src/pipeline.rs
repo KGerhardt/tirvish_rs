@@ -45,11 +45,25 @@ pub struct Element {
     pub sim: f64,
 }
 
+/// The order the TSV lists elements in: by (seqid, full_start), stable over `run`'s
+/// output order. TIR-Learner reads rows in this order, and its later stable sort
+/// keeps it among ties, so in-memory callers use the same order.
+pub fn sort_as_tsv(els: &mut [Element]) {
+    els.sort_by(|a, b| a.seqid.cmp(&b.seqid).then(a.full_start.cmp(&b.full_start)));
+}
+
+/// Elements of one chunk (its contigs, as `run` takes them), in the TSV's order.
+pub fn detect_chunk(contigs: &[(String, Vec<u8>)], p: &Params) -> Vec<Element> {
+    let mut els = run(contigs, p);
+    sort_as_tsv(&mut els);
+    els
+}
+
 /// Final elements as the gold-shape TSV (header + rows), sorted by (seqid, start)
 /// like parse_tirvish. Shared by the single-file CLI and run_batch's per-fragment
 /// emission. Sorts `els` in place.
 pub fn elements_tsv(els: &mut [Element]) -> String {
-    els.sort_by(|a, b| a.seqid.cmp(&b.seqid).then(a.full_start.cmp(&b.full_start)));
+    sort_as_tsv(els);
     let mut s = String::with_capacity(64 + els.len() * 80);
     s.push_str(
         "seqid\tfull_start\tfull_stop\ttsd1_start\ttsd1_stop\tbody_start\tbody_stop\t\

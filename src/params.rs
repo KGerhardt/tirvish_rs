@@ -108,6 +108,13 @@ impl Default for Params {
 }
 
 impl Params {
+    /// TIR-Learner v4's parameters (tirvish_new.py: `-seed 20 -mintirlen 10 -maxtirlen 1000
+    /// -mintirdist 10 -maxtirdist L -similar 80 -mintsd 2 -maxtsd 11 -vic 13`): the defaults,
+    /// with the maximum TIR distance set to TIR-Learner's maximum TIR length.
+    pub fn tir_learner(max_tir_len: u64) -> Self {
+        Params { max_tir_dist: max_tir_len, ..Params::default() }
+    }
+
     /// Set the similarity threshold and keep `sim_mult` consistent.
     pub fn set_similar(&mut self, similar: f64) {
         self.similar = similar;
